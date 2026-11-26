@@ -13,6 +13,7 @@ export interface EddnListener {
 
 export interface EddnListenerOptions {
   readonly relayUrl?: string;
+  readonly idleTimeoutMs?: number;
   readonly logger?: Pick<Console, "error" | "log" | "warn">;
   onMarketSnapshot?(snapshot: MarketSnapshot): Promise<void> | void;
   onBgsObservation?(observation: BgsSystemObservation): Promise<void> | void;
@@ -98,88 +99,70 @@ export function createEddnListener(
 ): EddnListener {
   const relayUrl = options.relayUrl ?? DEFAULT_EDDN_RELAY_URL;
   const logger = options.logger ?? console;
+  const idleTimeoutMs = options.idleTimeoutMs ?? 120_000;
   let socket: Subscriber | undefined;
   let isRunning = false;
   let loopPromise: Promise<void> | undefined;
 
-  return {
-    async start(): Promise<void> {
-      if (loopPromise) {
-        return loopPromise;
-      }
+  const supervise = async (): Promise<void> => {
+    while (isRunning) {
+      const subscriber = new Subscriber({
+        receiveTimeout: idleTimeoutMs,
+        heartbeatInterval: 15_000,
+        heartbeatTimeout: 45_000,
+        linger: 0,
+      });
+      socket = subscriber;
+      try {
+        subscriber.connect(relayUrl);
+        subscriber.subscribe();
+        logger.log(`Listening for EDDN data at ${relayUrl}`);
+        while (isRunning) {
+          let payload: Buffer | undefined;
+          try {
+            [payload] = await subscriber.receive();
+          } catch (error: unknown) {
+            if (!isRunning && isExpectedCloseError(error)) return;
+            if (typeof error === "object" && error !== null && "code" in error && error.code === "EAGAIN") {
+              logger.warn(`No EDDN frames for ${idleTimeoutMs} ms. Reopening subscription.`);
+              break;
+            }
+            throw error;
+          }
+          if (!isRunning || !payload) continue;
 
-      socket = new Subscriber();
-      socket.connect(relayUrl);
-      socket.subscribe();
-      isRunning = true;
-      logger.log(`Listening for EDDN commodity market data at ${relayUrl}`);
-
-      loopPromise = runListenerLoop(
-        socket,
-        logger,
-        options.onMarketSnapshot,
-        options.onBgsObservation,
-      ).finally(() => {
-        isRunning = false;
+          const envelope = parseEddnEnvelope(payload);
+          const snapshot = parseMarketSnapshotEnvelope(envelope);
+          if (snapshot) {
+            if (options.onMarketSnapshot) await options.onMarketSnapshot(snapshot);
+            else logMarketSnapshot(snapshot, logger);
+          }
+          const observation = parseBgsSystemObservation(envelope);
+          if (observation) await options.onBgsObservation?.(observation);
+        }
+      } finally {
+        subscriber.close();
         socket = undefined;
+      }
+    }
+  };
+
+  return {
+    start(): Promise<void> {
+      if (loopPromise) return loopPromise;
+      isRunning = true;
+      loopPromise = supervise().finally(() => {
+        isRunning = false;
         loopPromise = undefined;
       });
-
       return loopPromise;
     },
     async stop(): Promise<void> {
-      if (!isRunning) {
-        return;
-      }
-
       isRunning = false;
       socket?.close();
-
-      try {
-        await loopPromise;
-      } catch (error: unknown) {
-        if (!isExpectedCloseError(error)) {
-          throw error;
-        }
-      }
+      await loopPromise;
     },
   };
-}
-
-async function runListenerLoop(
-  socket: Subscriber,
-  logger: Pick<Console, "error" | "log" | "warn">,
-  onMarketSnapshot?: (snapshot: MarketSnapshot) => Promise<void> | void,
-  onBgsObservation?: (observation: BgsSystemObservation) => Promise<void> | void,
-): Promise<void> {
-  try {
-    for await (const [payload] of socket) {
-      if (!payload) {
-        continue;
-      }
-
-      const envelope = parseEddnEnvelope(payload);
-      const snapshot = parseMarketSnapshotEnvelope(envelope);
-
-      if (snapshot && onMarketSnapshot) {
-        await onMarketSnapshot(snapshot);
-      }
-
-      const bgsObservation = parseBgsSystemObservation(envelope);
-
-      if (bgsObservation && onBgsObservation) {
-        await onBgsObservation(bgsObservation);
-      }
-
-      if (snapshot && !onMarketSnapshot) {
-        logMarketSnapshot(snapshot, logger);
-      }
-    }
-  } catch (error: unknown) {
-    if (!isExpectedCloseError(error)) {
-      throw error;
-    }
-  }
 }
 
 export function parseMarketSnapshot(
