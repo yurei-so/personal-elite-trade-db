@@ -633,7 +633,7 @@ function parseImportedStation(candidate: string): ImportedStation | undefined {
   };
 }
 
-function parseImportedPowerplaySystem(
+export function parseImportedPowerplaySystem(
   candidate: string,
 ): ImportedPowerplaySystem | undefined {
   let parsed: unknown;
